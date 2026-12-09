@@ -389,14 +389,17 @@ def _schwab_vix() -> float | None:
 
 
 def latest_vix(*, source: str = "yahoo") -> float | None:
-    """VIX spot. ``source="schwab"`` quotes ``$VIX`` only."""
+    """VIX spot. ``source="schwab"`` quotes ``$VIX`` and falls back to Yahoo ``^VIX``.
+
+    The fallback is logged, so a Schwab outage shows in the run output instead of
+    silently turning the regime to neutral.
+    """
     if (source or "yahoo").lower() == "schwab":
         vix = _schwab_vix()
         if vix is not None and vix > 0:
             logger.info("VIX from Schwab: %.2f", vix)
             return vix
-        logger.info("VIX: Schwab quote missing")
-        return None
+        logger.warning("VIX: Schwab quote missing; using Yahoo ^VIX")
     try:
         hist = yf.Ticker("^VIX").history(period="5d", auto_adjust=True)
         if hist.empty:

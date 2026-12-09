@@ -171,7 +171,7 @@ CRON_TZ=America/Chicago
 
 | When (CT) | Mode |
 |-----------|------|
-| **06:00** | Every mode on the full universe (S&P 500 plus the AI, chip, energy, nuclear, and ETF names). Prices and fundamentals come from **Schwab** only. Schwab has no headline feed, next earnings date, or EPS surprise, so those inputs stay neutral. A rejected Schwab login sends one Slack message per day. Writes `athdip_setups.csv` and `screen_athdip.csv`. Then the paper book updates exits only (the cash close is already recorded) |
+| **06:00** | Every mode on the full universe (S&P 500 plus the AI, chip, energy, nuclear, and ETF names). Prices and fundamentals come from **Schwab** only. Schwab has no headline feed, next earnings date, or EPS surprise, so those inputs stay neutral. The VIX regime input is the one exception: if the Schwab `$VIX` quote is missing, it uses Yahoo `^VIX` and logs a warning, so a Schwab outage does not turn the regime neutral. A rejected Schwab login sends one Slack message per day. Writes `athdip_setups.csv` and `screen_athdip.csv`. Then the paper book updates exits only (the cash close is already recorded) |
 | **06:30–18:30** `*/30` | Athdip again on the **full universe** (S&P 500 plus the extra AI, chip, energy, nuclear, and ETF names). Alerts only tickers that were not already in the snapshot |
 | **19:00** | Same full screen again (EOD new-symbol Slack), then the paper book, which can open new athdip entries |
 | **Sunday 08:15** | Rotate the Schwab refresh token (`scripts/schwab-refresh.sh`). Weekday scans already rotate it; this covers a quiet week. A dead login still needs `scripts/schwab_auth.py` on the VM. |
