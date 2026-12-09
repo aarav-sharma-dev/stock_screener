@@ -137,7 +137,7 @@ Two more books are forward tests of an in-sample result (`scripts/experiment_ath
 | `mom_rsi42` | First later close with daily RSI(14) > 50, or a 42-session stop | Only names whose 12-7 month return is in the top third of the S&P 500 on the trigger session. Free slots fill by score |
 | `mom_depth_rsi42` | Same as `mom_rsi42` | Same gate. Free slots fill deepest below the all-time high first (the least tested idea) |
 
-The momentum books fetch S&P 500 daily closes from Yahoo on a day that has triggers, and cache the ranks in `output/paper_book_momentum.json`. If the fetch fails, they skip that day's entries and the run output says so.
+The momentum books fetch S&P 500 daily closes on a day that has triggers (420 days of history) and cache the ranks in `output/paper_book_momentum.json`. Schwab comes first. A name Schwab fails on, or returns with under 253 bars, is filled from Yahoo, and the run output says Schwab failed. If Schwab errors three times in a row (a dead login), the rest of the fetch goes to Yahoo. If neither source works, they skip that day's entries and the run output says so.
 
 Rules shared by all six books, except where the momentum books differ above:
 
