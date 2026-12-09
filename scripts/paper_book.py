@@ -14,6 +14,17 @@ the trigger-day close must be the lowest close of the last 20 sessions. That
 gate came from ``experiment_athdip_entry_timing.py`` (in-sample, 8 entries x 2
 exits). Treat it as a forward test, not a proven rule.
 
+Two momentum books (``mom_rsi42``, ``mom_depth_rsi42``) test the result of
+``experiment_athdip_literature.py`` and ``experiment_athdip_book_variants.py``
+(in-sample, 2024-12 to 2026-12, so exploratory): enter only names whose 12-7
+month return is in the top third of the S&P 500 on the trigger session, and
+sell on the first daily RSI(14) > 50 with a 42-session stop. ``mom_rsi42`` fills
+free slots by score, like the other books. ``mom_depth_rsi42`` fills them deepest
+below the all-time high first (the least tested idea). Both start on
+``FORWARD_SINCE`` and never replay earlier sessions, so their record is out of
+sample. If S&P 500 prices cannot be fetched on a day, they skip that day's
+entries and the note says so.
+
 The screen lists a name for 5 days after its trigger. Only the trigger day
 enters, like the 2026 test; later days on the list do not. A name that prints
 a new, lower RSI on a later day triggers again.
@@ -47,18 +58,39 @@ OUTPUT = ROOT / "output"
 STATE_PATH = OUTPUT / "paper_book.json"
 TRADES_PATH = OUTPUT / "paper_book.csv"
 SCREEN_PATH = OUTPUT / "screen_athdip.csv"
+MOMENTUM_CACHE_PATH = OUTPUT / "paper_book_momentum.json"
 
-BOOKS = ("hold10", "rsi50", "hold10_low20", "rsi50_low20")
+BOOKS = (
+    "hold10",
+    "rsi50",
+    "hold10_low20",
+    "rsi50_low20",
+    "mom_rsi42",
+    "mom_depth_rsi42",
+)
 EXIT_RULE = {
     "hold10": "hold10",
     "rsi50": "rsi50",
     "hold10_low20": "hold10",
     "rsi50_low20": "rsi50",
+    "mom_rsi42": "rsi50_t42",
+    "mom_depth_rsi42": "rsi50_t42",
 }
 LOW20_BOOKS = frozenset({"hold10_low20", "rsi50_low20"})
 LOW_WINDOW = 20
+# Momentum books (forward test of experiment_athdip_literature.py): only names whose
+# 12-7 month return is in the top third of the S&P 500 on the trigger session.
+MOMENTUM_BOOKS = frozenset({"mom_rsi42", "mom_depth_rsi42"})
+DEPTH_RANKED = frozenset({"mom_depth_rsi42"})  # fill slots deepest below ATH first
+MOM_TOP = 2.0 / 3.0
+MOM_RECENT_SESSIONS = 126
+MOM_LONG_SESSIONS = 252
+# These books never replay the past: the rule was found on 2024-12 to 2026-12 data, so only
+# sessions from this date on count as out of sample.
+FORWARD_SINCE = {"mom_rsi42": "2026-12-07", "mom_depth_rsi42": "2026-12-07"}
 MAX_POSITIONS = 10
 TIME_STOP = 20
+TIME_STOP_LONG = 42
 HOLD_DAYS = 10
 COST_PER_SIDE = 0.001  # 10 bps
 CHICAGO = ZoneInfo("America/Chicago")
@@ -67,11 +99,13 @@ NY = ZoneInfo("America/New_York")
 
 def exit_reason(rule: str, held: int, rsi: float | None, *, time_stop: int = TIME_STOP) -> str | None:
     """Reason to sell at this close, or None to keep the position."""
+    if rule == "rsi50_t42":
+        time_stop = TIME_STOP_LONG
     if held >= time_stop:
-        return "time20"
+        return f"time{time_stop}"
     if rule == "hold10" and held >= HOLD_DAYS:
         return "hold10"
-    if rule == "rsi50" and held >= 1 and rsi is not None and rsi > 50.0:
+    if rule in ("rsi50", "rsi50_t42") and held >= 1 and rsi is not None and rsi > 50.0:
         return "rsi50"
     return None
 
@@ -132,7 +166,15 @@ def ranked_signals(rows: list[dict], session: str | None = None) -> list[dict]:
             score = float(row.get("composite") or row.get("score") or 0.0)
         except (TypeError, ValueError):
             score = 0.0
-        cleaned.append({"ticker": ticker, "score": score, "trigger_date": trigger})
+        try:
+            depth = float(row.get("pct_from_ath"))
+            if depth != depth:  # NaN
+                depth = None
+        except (TypeError, ValueError):
+            depth = None
+        cleaned.append(
+            {"ticker": ticker, "score": score, "trigger_date": trigger, "pct_from_ath": depth}
+        )
     cleaned.sort(key=lambda r: (-r["score"], r["ticker"]))
     # One row per ticker
     seen: set[str] = set()
@@ -223,6 +265,60 @@ def is_low20(
     return min(window) == px
 
 
+def momentum_return(
+    ticker: str, session: str, calendar: list[str], bars: dict[str, dict[str, float]]
+) -> float | None:
+    """12-7 month return: close 126 sessions back over close 252 sessions back, minus 1.
+
+    Same definition as ``experiment_athdip_literature.py``. None when the SPY-calendar
+    session is missing or the ticker lacks either close.
+    """
+    if session not in calendar:
+        return None
+    i = calendar.index(session)
+    if i < MOM_LONG_SESSIONS:
+        return None
+    days = bars.get(ticker, {})
+    recent = days.get(calendar[i - MOM_RECENT_SESSIONS])
+    long_ago = days.get(calendar[i - MOM_LONG_SESSIONS])
+    if not recent or not long_ago or recent <= 0 or long_ago <= 0:
+        return None
+    return recent / long_ago - 1.0
+
+
+def momentum_percentiles(
+    session: str,
+    calendar: list[str],
+    universe_bars: dict[str, dict[str, float]],
+    tickers: list[str],
+    other_bars: dict[str, dict[str, float]] | None = None,
+) -> dict[str, float]:
+    """Percentile of each ticker's 12-7 month return within the universe on ``session``.
+
+    The share of universe names with a return at or below the ticker's, so 1.0 is the
+    strongest. A ticker outside the universe is ranked against it using ``other_bars``.
+    Tickers with no usable history are left out, so a momentum book never takes them.
+    """
+    dist = [
+        v
+        for t in universe_bars
+        if t != "SPY"
+        for v in [momentum_return(t, session, calendar, universe_bars)]
+        if v is not None
+    ]
+    if not dist:
+        return {}
+    out: dict[str, float] = {}
+    for ticker in tickers:
+        value = momentum_return(ticker, session, calendar, universe_bars)
+        if value is None and other_bars is not None:
+            value = momentum_return(ticker, session, calendar, other_bars)
+        if value is None:
+            continue
+        out[ticker] = sum(1 for v in dist if v <= value) / len(dist)
+    return out
+
+
 def _close_trade(pos: dict, exit_info: dict, cost: float) -> dict:
     closed = dict(pos)
     closed.update(exit_info)
@@ -276,14 +372,16 @@ def select_entries(
         px = closes_on_day.get(ticker)
         if px is None or px <= 0:
             continue
-        picked.append(
-            {
-                "ticker": ticker,
-                "entry_date": session,
-                "entry_px": px,
-                "score": row["score"],
-            }
-        )
+        lot = {
+            "ticker": ticker,
+            "entry_date": session,
+            "entry_px": px,
+            "score": row["score"],
+        }
+        for key in ("mom_rank", "pct_from_ath"):
+            if row.get(key) is not None:
+                lot[key] = row[key]
+        picked.append(lot)
     return picked
 
 
@@ -296,12 +394,15 @@ def advance(
     calendar: list[str],
     bars: dict[str, dict[str, float]],
     rsi_by_ticker: dict[str, dict[str, float]],
+    momentum: dict[str, float] | None = None,
 ) -> list[str]:
-    """Update both books through ``session``. Returns human-readable notes.
+    """Update every book through ``session``. Returns human-readable notes.
 
     Exits always run. Entries run only when ``allow_entries`` is true and this
     session has not already opened trades. ``ranked`` must already be limited
-    to names that triggered on ``session``.
+    to names that triggered on ``session``. ``momentum`` maps ticker to its 12-7
+    month percentile in the S&P 500 on ``session``; the momentum books need it and
+    skip entries when it is None.
     """
     notes: list[str] = []
     cost = float(state.get("cost_per_side", COST_PER_SIDE))
@@ -337,6 +438,26 @@ def advance(
             candidates = [
                 r for r in ranked if is_low20(r["ticker"], session, calendar, bars)
             ]
+        if name in MOMENTUM_BOOKS:
+            if session < FORWARD_SINCE.get(name, ""):
+                continue  # forward test only; never replay earlier sessions
+            if momentum is None:
+                if ranked:
+                    notes.append(f"{name}: momentum ranks unavailable; entries skipped")
+                continue
+            candidates = [
+                dict(r, mom_rank=momentum[r["ticker"]])
+                for r in ranked
+                if momentum.get(r["ticker"], -1.0) >= MOM_TOP
+            ]
+            if name in DEPTH_RANKED:
+                # Deepest below ATH first; a missing depth sorts as 0.0, like the backtest.
+                candidates.sort(
+                    key=lambda r: (
+                        r["pct_from_ath"] if r.get("pct_from_ath") is not None else 0.0,
+                        r["ticker"],
+                    )
+                )
         closes_on_day = {t: days.get(session) for t, days in bars.items()}
         picked = select_entries(
             candidates,
@@ -539,6 +660,47 @@ def load_prices(tickers: list[str]) -> tuple[dict, str | None]:
     return frames, f"Schwab daily history failed ({schwab_error}); used Yahoo daily closes."
 
 
+def load_momentum(
+    session: str,
+    tickers: list[str],
+    bars: dict[str, dict[str, float]],
+    *,
+    cache_path: Path = MOMENTUM_CACHE_PATH,
+) -> tuple[dict[str, float] | None, str | None]:
+    """12-7 month percentiles for ``tickers`` on ``session``, with a note on failure.
+
+    Ranks against today's S&P 500 using Yahoo adjusted daily closes (the data the
+    backtest used) and the Yahoo SPY calendar, which has the 252+ sessions of history
+    that the Schwab frames may not. Cached per session so a rerun does not refetch.
+    """
+    cached: dict = {}
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = {}
+    if cached.get("session") == session and set(tickers) <= set(cached.get("covered", [])):
+        return dict(cached.get("ranks", {})), None
+    try:
+        from stock_screener.data.universe import resolve_universe
+
+        names = resolve_universe(limit=None, universe="sp500")
+        frames = fetch_yahoo_frames(sorted(set(names) | {"SPY"}), years=2)
+        calendar, universe_bars = bars_from_frames(frames)
+    except Exception as exc:  # noqa: BLE001 — report and skip the momentum books
+        return None, f"momentum ranks unavailable ({exc.__class__.__name__}); momentum books skipped"
+    if session not in calendar:
+        return None, f"momentum ranks unavailable (no Yahoo bar for {session}); momentum books skipped"
+    ranks = momentum_percentiles(session, calendar, universe_bars, tickers, other_bars=bars)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps({"session": session, "covered": sorted(tickers), "ranks": ranks}, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+    return ranks, None
+
+
 def run(now_ct: datetime | None = None, *, screen_path: Path = SCREEN_PATH) -> int:
     now_ct = now_ct or datetime.now(CHICAGO)
     state = load_state()
@@ -561,6 +723,11 @@ def run(now_ct: datetime | None = None, *, screen_path: Path = SCREEN_PATH) -> i
     allow_entries = bool(screen) and screen_day == session
     rsi_by_ticker = {t: rsi_table(days) for t, days in bars.items() if t != "SPY"}
     triggered = [r for r in screen if r.get("trigger_date") == session]
+    momentum, momentum_note = None, None
+    if allow_entries and triggered and session >= min(FORWARD_SINCE.values()):
+        momentum, momentum_note = load_momentum(
+            session, [r["ticker"] for r in triggered], bars
+        )
     notes = advance(
         state,
         session=session,
@@ -569,7 +736,10 @@ def run(now_ct: datetime | None = None, *, screen_path: Path = SCREEN_PATH) -> i
         calendar=calendar,
         bars=bars,
         rsi_by_ticker=rsi_by_ticker,
+        momentum=momentum,
     )
+    if momentum_note:
+        notes.insert(0, momentum_note)
     if price_note:
         notes.insert(0, price_note)
     if not allow_entries:

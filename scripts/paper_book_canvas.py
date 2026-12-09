@@ -37,12 +37,16 @@ BOOK_LABELS = {
     "rsi50": "RSI 50",
     "hold10_low20": "Hold 10 + 20-day low",
     "rsi50_low20": "RSI 50 + 20-day low",
+    "mom_rsi42": "Momentum + RSI 50 (42-day stop)",
+    "mom_depth_rsi42": "Momentum, deepest first + RSI 50 (42-day stop)",
 }
 BOOK_SUMMARY_LABELS = {
     "hold10": "Hold 10 sessions",
     "rsi50": "RSI(14) above 50",
     "hold10_low20": "Hold 10, 20-day low only",
     "rsi50_low20": "RSI(14) above 50, 20-day low only",
+    "mom_rsi42": "Momentum top third, RSI(14) above 50, 42-session stop (forward test from 2026-12-07)",
+    "mom_depth_rsi42": "Momentum top third, deepest below ATH first, RSI(14) above 50, 42-session stop (forward test from 2026-12-07)",
 }
 
 
@@ -118,6 +122,11 @@ def build_markdown(state: dict, marks: dict[tuple[str, str], float], session: st
         "- **20-day low books (parallel):** same exits, but only when the trigger-day close is "
         "the lowest close of the last 20 sessions. Other triggers are skipped. This is an "
         "in-sample finding from the entry-timing test, so it is a forward test.",
+        "- **Momentum books (forward test from 2026-12-07, never replayed):** only names whose "
+        "12-7 month return is in the top third of the S&P 500 on the trigger session. Sell on the "
+        "first later close with daily RSI(14) > 50, with a 42-session stop. Momentum fills free "
+        "slots by score; Momentum, deepest first fills them deepest below the all-time high first "
+        "(least tested). Both come from an in-sample backtest, so they are exploratory.",
         "",
     ]
 

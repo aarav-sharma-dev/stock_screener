@@ -14,7 +14,9 @@ differences from the live Schwab screen: adjusted closes and 4h bar edges.
   python3 scripts/paper_book_backfill.py --start 2026-11-02          # writes state
 
 Writing replaces ``output/paper_book.json`` after saving the old file next to
-it. The live 19:00 CT run then continues from the replayed book.
+it. The live 19:00 CT run then continues from the replayed book. The momentum
+books (``mom_*``) are forward-only: the replay never enters them, and writing
+keeps their live lots instead of replacing them.
 """
 
 from __future__ import annotations
@@ -208,6 +210,11 @@ def main(argv: list[str] | None = None) -> int:
         backup = OUTPUT / f"paper_book.before-backfill-{stamp}.json"
         shutil.copy2(pb.STATE_PATH, backup)
         print(f"\nSaved previous state → {backup}")
+        # The momentum books are forward-only. A replay leaves them empty, so keep the
+        # live record instead of overwriting it.
+        live = pb.load_state()
+        for name in pb.MOMENTUM_BOOKS:
+            state["books"][name] = live["books"][name]
     state["last_entry_session"] = sessions[-1]
     pb.save_state(state)
     pb.write_trades(pb.flatten_trades(state, bars))

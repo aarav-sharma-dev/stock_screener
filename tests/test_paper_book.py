@@ -81,7 +81,7 @@ class Book(unittest.TestCase):
         state = pb.new_state()
         bars = {"LOW": lows}
         _go(state, cal[-1], [{"ticker": "LOW", "score": 1}], cal, bars)
-        for name in pb.BOOKS:
+        for name in ("hold10", "rsi50", "hold10_low20", "rsi50_low20"):
             self.assertEqual(
                 [p["ticker"] for p in state["books"][name]["open"]], ["LOW"], name
             )
@@ -177,6 +177,228 @@ class Book(unittest.TestCase):
         self.assertNotIn("ineligible", state)
         self.assertNotIn("seeded", state)
         self.assertEqual(set(state["books"]), set(pb.BOOKS))
+
+
+class MomentumExit(unittest.TestCase):
+    def test_rsi_with_long_stop_waits_past_20_sessions(self):
+        self.assertIsNone(pb.exit_reason("rsi50_t42", 20, 40))
+        self.assertIsNone(pb.exit_reason("rsi50_t42", 41, 40))
+        self.assertEqual(pb.exit_reason("rsi50_t42", 42, 40), "time42")
+        self.assertEqual(pb.exit_reason("rsi50_t42", 3, 50.1), "rsi50")
+        self.assertIsNone(pb.exit_reason("rsi50_t42", 0, 60))
+
+    def test_default_rsi_exit_still_stops_at_20(self):
+        self.assertEqual(pb.exit_reason("rsi50", 20, 40), "time20")
+
+
+def _universe(cal, n=9):
+    """Names with growth strengthening in the ticker number, so M0 is the weakest."""
+    bars = {"SPY": {d: 100.0 for d in cal}}
+    for k in range(n):
+        # Close 252 sessions back is 100; close 126 sessions back is 100 * (1 + 0.1 * k).
+        px = {}
+        for i, d in enumerate(cal):
+            if i == len(cal) - 1 - pb.MOM_LONG_SESSIONS:
+                px[d] = 100.0
+            elif i == len(cal) - 1 - pb.MOM_RECENT_SESSIONS:
+                px[d] = 100.0 * (1.0 + 0.1 * k)
+            else:
+                px[d] = 100.0
+        bars[f"M{k}"] = px
+    return bars
+
+
+class Momentum(unittest.TestCase):
+    def test_return_needs_both_closes(self):
+        cal = _cal(pb.MOM_LONG_SESSIONS + 5)
+        bars = _universe(cal)
+        session = cal[-1]
+        self.assertAlmostEqual(pb.momentum_return("M5", session, cal, bars), 0.5)
+        self.assertIsNone(pb.momentum_return("NOPE", session, cal, bars))
+        self.assertIsNone(pb.momentum_return("M5", cal[10], cal, bars))  # too little history
+
+    def test_percentile_is_share_of_universe_at_or_below(self):
+        cal = _cal(pb.MOM_LONG_SESSIONS + 5)
+        bars = _universe(cal, n=9)  # M0..M8, returns 0.0 .. 0.8
+        got = pb.momentum_percentiles(cal[-1], cal, bars, ["M0", "M2", "M8"])
+        self.assertAlmostEqual(got["M0"], 1 / 9)
+        self.assertAlmostEqual(got["M2"], 3 / 9)
+        self.assertAlmostEqual(got["M8"], 1.0)
+
+    def test_name_without_history_is_left_out(self):
+        cal = _cal(pb.MOM_LONG_SESSIONS + 5)
+        bars = _universe(cal)
+        got = pb.momentum_percentiles(cal[-1], cal, bars, ["M8", "IPO"])
+        self.assertIn("M8", got)
+        self.assertNotIn("IPO", got)
+
+    def test_outside_name_ranks_against_the_universe_with_other_bars(self):
+        cal = _cal(pb.MOM_LONG_SESSIONS + 5)
+        bars = _universe(cal, n=9)
+        extra = {"EXTRA": dict(bars["M8"])}  # same return as the strongest name
+        got = pb.momentum_percentiles(cal[-1], cal, bars, ["EXTRA"], other_bars=extra)
+        self.assertAlmostEqual(got["EXTRA"], 1.0)
+
+
+FWD = "2026-12-07"
+
+
+class MomentumBooks(unittest.TestCase):
+    def _setup(self, n=4):
+        cal = _cal(30, "2026-11-23")  # 2026-12-07 is index 10
+        self.assertEqual(cal[10], FWD)
+        names = [f"N{i}" for i in range(n)]
+        bars = {nm: {cal[10]: 10.0} for nm in names}
+        return cal, names, bars
+
+    def _ranked(self, names, depths=None):
+        depths = depths or {}
+        return [
+            {"ticker": nm, "score": 90 - i, "pct_from_ath": depths.get(nm)}
+            for i, nm in enumerate(names)
+        ]
+
+    def test_only_top_third_enters_and_score_order_is_kept(self):
+        cal, names, bars = self._setup(4)
+        mom = {"N0": 0.5, "N1": 0.9, "N2": 0.66, "N3": 0.95}  # 0.66 is just under 2/3
+        state = pb.new_state()
+        pb.advance(
+            state, session=FWD, ranked=self._ranked(names), allow_entries=True,
+            calendar=cal, bars=bars, rsi_by_ticker={}, momentum=mom,
+        )
+        got = [p["ticker"] for p in state["books"]["mom_rsi42"]["open"]]
+        self.assertEqual(got, ["N1", "N3"])
+        self.assertAlmostEqual(state["books"]["mom_rsi42"]["open"][0]["mom_rank"], 0.9)
+        # The other books ignore momentum.
+        self.assertEqual(len(state["books"]["rsi50"]["open"]), 4)
+
+    def test_depth_book_takes_the_deepest_first_when_slots_are_short(self):
+        cal, names, bars = self._setup(4)
+        mom = {nm: 0.9 for nm in names}
+        depths = {"N0": -8.0, "N1": -30.0, "N2": -15.0, "N3": None}
+        state = pb.new_state()
+        state["max_positions"] = 2
+        pb.advance(
+            state, session=FWD, ranked=self._ranked(names, depths), allow_entries=True,
+            calendar=cal, bars=bars, rsi_by_ticker={}, momentum=mom,
+        )
+        self.assertEqual(
+            [p["ticker"] for p in state["books"]["mom_depth_rsi42"]["open"]], ["N1", "N2"]
+        )
+        # Same gate, score order: the two highest scores.
+        self.assertEqual(
+            [p["ticker"] for p in state["books"]["mom_rsi42"]["open"]], ["N0", "N1"]
+        )
+
+    def test_missing_depth_sorts_as_zero(self):
+        cal, names, bars = self._setup(3)
+        mom = {nm: 0.9 for nm in names}
+        depths = {"N0": -5.0, "N1": None, "N2": -1.0}
+        state = pb.new_state()
+        state["max_positions"] = 3
+        pb.advance(
+            state, session=FWD, ranked=self._ranked(names, depths), allow_entries=True,
+            calendar=cal, bars=bars, rsi_by_ticker={}, momentum=mom,
+        )
+        self.assertEqual(
+            [p["ticker"] for p in state["books"]["mom_depth_rsi42"]["open"]],
+            ["N0", "N2", "N1"],
+        )
+
+    def test_momentum_books_never_enter_before_their_start(self):
+        cal, names, bars = self._setup(2)
+        early = cal[9]
+        bars = {nm: {early: 10.0} for nm in names}
+        state = pb.new_state()
+        pb.advance(
+            state, session=early, ranked=self._ranked(names), allow_entries=True,
+            calendar=cal, bars=bars, rsi_by_ticker={},
+            momentum={nm: 0.99 for nm in names},
+        )
+        for name in pb.MOMENTUM_BOOKS:
+            self.assertEqual(state["books"][name]["open"], [], name)
+        self.assertEqual(len(state["books"]["rsi50"]["open"]), 2)
+
+    def test_missing_momentum_skips_and_says_so(self):
+        cal, names, bars = self._setup(2)
+        state = pb.new_state()
+        notes = pb.advance(
+            state, session=FWD, ranked=self._ranked(names), allow_entries=True,
+            calendar=cal, bars=bars, rsi_by_ticker={}, momentum=None,
+        )
+        for name in pb.MOMENTUM_BOOKS:
+            self.assertEqual(state["books"][name]["open"], [], name)
+            self.assertTrue(any(name in n and "unavailable" in n for n in notes), name)
+        self.assertEqual(len(state["books"]["hold10"]["open"]), 2)
+
+    def test_momentum_books_hold_past_20_sessions_until_rsi_or_42(self):
+        cal = _cal(60, "2026-12-07")
+        bars = {"AAA": {d: 50.0 for d in cal}}
+        rsi = {"AAA": {d: 40.0 for d in cal}}  # never above 50
+        state = pb.new_state()
+        pb.advance(
+            state, session=cal[0], ranked=[{"ticker": "AAA", "score": 1, "pct_from_ath": -10.0}],
+            allow_entries=True, calendar=cal, bars=bars, rsi_by_ticker=rsi,
+            momentum={"AAA": 0.9},
+        )
+        pb.advance(
+            state, session=cal[25], ranked=[], allow_entries=False,
+            calendar=cal, bars=bars, rsi_by_ticker=rsi,
+        )
+        # The 20-session books are done; the 42-session momentum books are not.
+        self.assertEqual(state["books"]["rsi50"]["closed"][0]["reason"], "time20")
+        self.assertEqual(state["books"]["mom_rsi42"]["closed"], [])
+        pb.advance(
+            state, session=cal[45], ranked=[], allow_entries=False,
+            calendar=cal, bars=bars, rsi_by_ticker=rsi,
+        )
+        closed = state["books"]["mom_rsi42"]["closed"]
+        self.assertEqual([t["reason"] for t in closed], ["time42"])
+        self.assertEqual(closed[0]["held"], 42)
+
+
+class MomentumLoader(unittest.TestCase):
+    def test_loader_failure_is_reported_not_raised(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            original = pb.fetch_yahoo_frames
+
+            def boom(tickers, years=2):
+                raise OSError("no network")
+
+            pb.fetch_yahoo_frames = boom
+            try:
+                ranks, note = pb.load_momentum(
+                    "2026-12-07", ["AAA"], {}, cache_path=Path(tmp) / "mom.json"
+                )
+            finally:
+                pb.fetch_yahoo_frames = original
+        self.assertIsNone(ranks)
+        self.assertIn("momentum books skipped", note)
+
+    def test_cached_ranks_are_reused_for_the_same_session(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mom.json"
+            path.write_text(
+                json.dumps({"session": "2026-12-07", "covered": ["AAA"], "ranks": {"AAA": 0.8}}),
+                encoding="utf-8",
+            )
+            original = pb.fetch_yahoo_frames
+
+            def boom(tickers, years=2):
+                raise AssertionError("should not fetch")
+
+            pb.fetch_yahoo_frames = boom
+            try:
+                ranks, note = pb.load_momentum("2026-12-07", ["AAA"], {}, cache_path=path)
+            finally:
+                pb.fetch_yahoo_frames = original
+        self.assertEqual(ranks, {"AAA": 0.8})
+        self.assertIsNone(note)
 
 
 class PriceSource(unittest.TestCase):
