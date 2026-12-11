@@ -156,6 +156,7 @@ python3 scripts/paper_book_backfill.py --start 2026-11-02 --dry-run   # replay f
 - `output/paper_book.json` is the state, and `output/paper_book.csv` is the flat ledger.
 - `paper_book_backfill.py` without `--dry-run` replaces the state, after saving the old file next to it. It keeps the live `mom_*` books.
 - `paper_book_canvas.py` refreshes a Slack canvas after each book update. It needs a bot token with `canvases:write` that can edit the canvas. A failure is logged and does not change the book.
+- The canvas has an "Is it real or luck?" table per book: per-trade Sharpe, the probabilistic Sharpe ratio (chance the true mean is above zero), and how many more trades a 95% read needs (`scripts/sharpe_stats.py`, standard library only; formulas from Bailey and Lopez de Prado 2012, cross-checked against the MIT-licensed `qtmath`). Trades overlap and share the market, so the odds are optimistic.
 
 ### Cron (VM) — Schwab every 30m + Yahoo open/close
 

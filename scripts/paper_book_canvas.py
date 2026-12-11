@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import sys
 from datetime import datetime
@@ -25,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import paper_book as pb  # noqa: E402
+from sharpe_stats import trade_stats  # noqa: E402
 
 OUTPUT = ROOT / "output"
 CANVAS_PATH = OUTPUT / "paper_book_canvas.json"
@@ -61,6 +63,36 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
     ]
     lines.extend("| " + " | ".join(r) + " |" for r in rows)
     return "\n".join(lines)
+
+
+def significance_rows(state: dict) -> list[list[str]]:
+    """Per-trade Sharpe, PSR and trades still needed, one row per book."""
+    rows = []
+    for name in pb.BOOKS:
+        book = state["books"].get(name, {"open": [], "closed": []})
+        stats = trade_stats([t["net_ret"] for t in book["closed"]])
+        if not stats["enough"]:
+            rows.append(
+                [BOOK_LABELS[name], str(stats["n"]), "n/a", "n/a", "needs 10 closed trades"]
+            )
+            continue
+        need = stats["min_trades"]
+        if need is None:
+            verdict = "no edge shown (Sharpe not above zero)"
+        elif need <= stats["n"]:
+            verdict = "enough trades for 95% confidence (this sample only)"
+        else:
+            verdict = f"about {math.ceil(need - stats['n'])} more trades"
+        rows.append(
+            [
+                BOOK_LABELS[name],
+                str(stats["n"]),
+                f"{stats['sharpe']:+.2f}",
+                f"{stats['psr']:.0%}",
+                verdict,
+            ]
+        )
+    return rows
 
 
 def last_prices(trades_path: Path = pb.TRADES_PATH) -> dict[tuple[str, str], float]:
@@ -114,6 +146,17 @@ def build_markdown(state: dict, marks: dict[tuple[str, str], float], session: st
             ["Book", "Closed", "Win", "Avg net (closed)", "Open", "Avg mark (open, net)"],
             summary,
         ),
+        "",
+        "# Is it real or luck?",
+        _table(
+            ["Book", "Closed trades", "Sharpe per trade", "Chance true mean > 0", "To reach 95%"],
+            significance_rows(state),
+        ),
+        "Per-trade Sharpe is the mean net trade return over its standard deviation. The chance "
+        "uses the probabilistic Sharpe ratio (Bailey and Lopez de Prado) with this sample's skew "
+        "and kurtosis. Trades overlap in time and share the market, so these odds are "
+        "optimistic. The first four books also include replayed trades that were used to pick "
+        "their rules, so only forward trades count as evidence.",
         "",
         "# Rules",
         "- **Entry:** athdip name whose 4h RSI low printed that session, at its daily close.",
