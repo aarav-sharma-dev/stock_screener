@@ -66,6 +66,38 @@ class Markdown(unittest.TestCase):
         self.assertEqual(got, {("hold10", "NVDA"): 125.53})
 
 
+class Significance(unittest.TestCase):
+    def _book_state(self, returns):
+        state = pb.new_state()
+        state["books"]["rsi50"]["closed"] = [
+            {"ticker": f"T{i}", "entry_date": "2026-11-02", "exit_date": "2026-11-09", "net_ret": r}
+            for i, r in enumerate(returns)
+        ]
+        return state
+
+    def test_every_book_gets_a_row_and_empty_books_say_so(self):
+        rows = pc.significance_rows(pb.new_state())
+        self.assertEqual(len(rows), len(pb.BOOKS))
+        self.assertTrue(all(r[-1] == "needs 10 closed trades" for r in rows))
+
+    def test_winning_book_reports_trades_still_needed(self):
+        rets = [0.03, -0.01, 0.02, 0.04, -0.02, 0.03, 0.01, 0.02, -0.01, 0.03, 0.02, 0.0]
+        row = next(r for r in pc.significance_rows(self._book_state(rets)) if r[0] == pc.BOOK_LABELS["rsi50"])
+        self.assertEqual(row[1], "12")
+        self.assertTrue(row[2].startswith("+"))
+        self.assertTrue(row[3].endswith("%"))
+
+    def test_losing_book_is_flagged(self):
+        rets = [-0.02, 0.01, -0.03, 0.0, -0.01, 0.005, -0.02, -0.01, 0.0, -0.015]
+        row = next(r for r in pc.significance_rows(self._book_state(rets)) if r[0] == pc.BOOK_LABELS["rsi50"])
+        self.assertIn("no edge shown", row[4])
+
+    def test_section_is_in_the_markdown(self):
+        md = pc.build_markdown(self._book_state([0.01] * 3), {}, "2026-11-20")
+        self.assertIn("# Is it real or luck?", md)
+        self.assertIn("optimistic", md)
+
+
 class Token(unittest.TestCase):
     def test_reads_export_style_env_file(self):
         import os
