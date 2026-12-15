@@ -54,6 +54,132 @@ HEADLINE_KEYWORDS = (
 
 RISK_NOTE_KEYWORDS = ("fomc", "cpi", "consumer price", "pce", "nonfarm payroll", "employment situation")
 
+# How surprises vs. expectations typically move US equities for each macro release.
+REACTION_GUIDES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("fomc",),
+        "Dovish tone -> stocks up; hawkish -> stocks down (high 2-way whip)",
+    ),
+    (
+        ("cpi", "consumer price", "pce", "personal income and outlays", "ppi", "producer price"),
+        "Cooler print -> stocks up (rate relief); hotter -> stocks down (yields up)",
+    ),
+    (
+        ("nonfarm payroll", "employment situation"),
+        "Steady jobs + cool wages -> stocks up; hot wages or job drop -> stocks down",
+    ),
+    (
+        ("jobless claims",),
+        "Steady claims -> neutral/up; sharp spike -> stocks down (growth fear)",
+    ),
+    (
+        ("jolts",),
+        "Gradual cooling -> stocks up (less wage pressure); hot jump -> stocks down",
+    ),
+    (
+        ("retail sales", "gdp", "durable goods", "industrial production", "housing starts", "home sales"),
+        "Solid beat -> stocks up (growth); sharp miss -> stocks down (slowdown fear)",
+    ),
+    (
+        ("quadruple witching", "options expiration", "opex"),
+        "Directionally neutral; heavier volume and pin/whip risk into close",
+    ),
+)
+
+
+def event_equity_reaction(event_name: str) -> str | None:
+    """Plain-English directional guide for how a surprise typically moves stocks."""
+    low = (event_name or "").lower()
+    for keywords, guide in REACTION_GUIDES:
+        if any(k in low for k in keywords):
+            return guide
+    return None
+
+
+def classify_market_mood(
+    *,
+    vix: float | None,
+    vix_5d: float | None,
+    spy_5d_pct: float | None,
+    spy_20d_pct: float | None,
+    tnx: float | None,
+    tnx_5d_bps: float | None,
+) -> dict[str, Any]:
+    """Classify pre-week equity mood from VIX, SPY trend, and 10Y Treasury yield move."""
+    v = vix if vix is not None else 18.0
+    s5 = spy_5d_pct if spy_5d_pct is not None else 0.0
+    t5 = tnx_5d_bps if tnx_5d_bps is not None else 0.0
+
+    if v >= 28.0 or (v >= 22.0 and s5 <= -3.0):
+        label = "Risk-off / stressed"
+        bias = (
+            "Elevated volatility and recent selling heading in; negative surprises tend to hit "
+            "harder, though cool inflation or dovish relief rallies can be sharp."
+        )
+    elif v >= 20.0 or s5 <= -2.0 or t5 >= 15.0:
+        label = "Cautious / choppy"
+        bias = (
+            "Elevated vol or rate/tape pressure heading in; stocks are sensitive to hotter "
+            "inflation or hawkish Fed surprises."
+        )
+    elif v < 16.0 and s5 >= 0.0 and t5 <= 10.0:
+        label = "Risk-on / calm"
+        bias = (
+            "Low volatility and steady tape favor upside drift unless a hot inflation or "
+            "hawkish surprise breaks the calm."
+        )
+    else:
+        label = "Neutral / mixed"
+        bias = "Moderate volatility and mixed tape; direction next week will hinge on the data surprises."
+
+    return {
+        "label": label,
+        "bias": bias,
+        "vix": vix,
+        "vix_5d": vix_5d,
+        "spy_5d_pct": spy_5d_pct,
+        "spy_20d_pct": spy_20d_pct,
+        "tnx": tnx,
+        "tnx_5d_bps": tnx_5d_bps,
+    }
+
+
+def fetch_market_mood() -> dict[str, Any] | None:
+    """Pull current VIX, SPY, and 10Y yield (^TNX) from Yahoo to gauge pre-week mood."""
+    try:
+        import yfinance as yf
+    except ImportError:
+        return None
+
+    def _closes(sym: str) -> list[float]:
+        try:
+            h = yf.Ticker(sym).history(period="2mo")["Close"].dropna()
+            return [float(x) for x in h.tolist() if x > 0]
+        except Exception:  # noqa: BLE001
+            return []
+
+    vix_c = _closes("^VIX")
+    spy_c = _closes("SPY")
+    tnx_c = _closes("^TNX")
+    if not vix_c and not spy_c:
+        return None
+
+    vix = vix_c[-1] if vix_c else None
+    vix_5d = (vix_c[-1] - vix_c[-6]) if len(vix_c) >= 6 else None
+    spy_5d_pct = ((spy_c[-1] / spy_c[-6] - 1.0) * 100.0) if len(spy_c) >= 6 else None
+    spy_20d_pct = ((spy_c[-1] / spy_c[-21] - 1.0) * 100.0) if len(spy_c) >= 21 else None
+    tnx = tnx_c[-1] if tnx_c else None
+    tnx_5d_bps = ((tnx_c[-1] - tnx_c[-6]) * 100.0) if len(tnx_c) >= 6 else None
+
+    return classify_market_mood(
+        vix=vix,
+        vix_5d=vix_5d,
+        spy_5d_pct=spy_5d_pct,
+        spy_20d_pct=spy_20d_pct,
+        tnx=tnx,
+        tnx_5d_bps=tnx_5d_bps,
+    )
+
 
 def next_week_window(as_of: date) -> tuple[date, date]:
     """Return the upcoming Monday..Friday calendar week strictly after ``as_of``."""
@@ -329,6 +455,7 @@ def format_recap(
     events: list[dict[str, Any]],
     *,
     earnings: list[tuple[date, str]] | None = None,
+    mood: dict[str, Any] | None = None,
     warning: str | None = None,
     include_low: bool = False,
 ) -> str:
@@ -337,6 +464,21 @@ def format_recap(
     lines = [header]
     if warning:
         lines.append(f"_Note: {warning}_")
+
+    if mood:
+        bits = []
+        if mood.get("vix") is not None:
+            v5 = f" ({mood['vix_5d']:+.1f} 5d)" if mood.get("vix_5d") is not None else ""
+            bits.append(f"VIX {mood['vix']:.1f}{v5}")
+        if mood.get("spy_5d_pct") is not None:
+            s20 = f", {mood['spy_20d_pct']:+.1f}% 20d" if mood.get("spy_20d_pct") is not None else ""
+            bits.append(f"SPY {mood['spy_5d_pct']:+.1f}% 5d{s20}")
+        if mood.get("tnx") is not None:
+            t5 = f" ({mood['tnx_5d_bps']:+.0f} bps 5d)" if mood.get("tnx_5d_bps") is not None else ""
+            bits.append(f"10Y {mood['tnx']:.2f}%{t5}")
+        metrics = f" ({' · '.join(bits)})" if bits else ""
+        lines.append(f"\n*Market Mood Entering Week: {mood['label']}*{metrics}")
+        lines.append(f"_{mood['bias']} (Market pricing entering the week, not a forecast of unreleased prints.)_")
 
     kept = [
         ev for ev in events if include_low or ev.get("importance") in ("high", "med")
@@ -359,6 +501,9 @@ def format_recap(
                     title = f"{title} ({ev['period']})"
                 extra = f" · prev {ev['previous']}" if ev.get("previous") else ""
                 lines.append(f"• {tag} {ev['time_ct']} — *{title}* [{ev['source']}]{extra}")
+                guide = event_equity_reaction(ev["name"])
+                if guide and ev["importance"] in ("high", "med"):
+                    lines.append(f"  _{guide}_")
 
     if earnings:
         lines.append("\n*Open paper-book earnings next week*")
@@ -404,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--end", default=None, help="Explicit end date YYYY-MM-DD")
     p.add_argument("--include-low", action="store_true", help="Include low-impact releases/auctions")
     p.add_argument("--no-earnings", action="store_true", help="Skip Yahoo earnings lookup for open lots")
+    p.add_argument("--no-mood", action="store_true", help="Skip VIX/SPY/10Y pre-week market mood lookup")
     p.add_argument("--print", dest="print_only", action="store_true", help="Print only; do not post to Slack")
     p.add_argument("--no-slack", action="store_true", help="Alias for --print")
     args = p.parse_args(argv)
@@ -423,11 +569,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.no_earnings
         else fetch_open_lot_earnings(open_paper_book_tickers(), start, end)
     )
+    mood = None if args.no_mood else fetch_market_mood()
     text = format_recap(
         start,
         end,
         all_events,
         earnings=earnings,
+        mood=mood,
         warning=warning,
         include_low=args.include_low,
     )

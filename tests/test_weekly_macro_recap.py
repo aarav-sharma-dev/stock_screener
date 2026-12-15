@@ -117,5 +117,44 @@ class NormalizeAndFormat(unittest.TestCase):
         self.assertIn("Christmas Day", text)
 
 
+class MoodAndReaction(unittest.TestCase):
+    def test_event_reaction_guides_cover_key_releases(self):
+        self.assertIn("Cooler print -> stocks up", wmr.event_equity_reaction("Personal Income and Outlays (PCE)"))
+        self.assertIn("Dovish tone -> stocks up", wmr.event_equity_reaction("FOMC Minutes"))
+        self.assertIn("Steady jobs", wmr.event_equity_reaction("Nonfarm Payrolls (Employment Situation)"))
+        self.assertIsNone(wmr.event_equity_reaction("Christmas Day (NYSE closed)"))
+
+    def test_market_mood_regimes(self):
+        stressed = wmr.classify_market_mood(
+            vix=24.6, vix_5d=1.4, spy_5d_pct=-3.3, spy_20d_pct=-4.0, tnx=4.86, tnx_5d_bps=-14.0
+        )
+        self.assertEqual(stressed["label"], "Risk-off / stressed")
+
+        calm = wmr.classify_market_mood(
+            vix=13.5, vix_5d=-0.8, spy_5d_pct=1.2, spy_20d_pct=3.5, tnx=4.10, tnx_5d_bps=-5.0
+        )
+        self.assertEqual(calm["label"], "Risk-on / calm")
+
+        cautious = wmr.classify_market_mood(
+            vix=21.0, vix_5d=2.0, spy_5d_pct=-1.0, spy_20d_pct=0.5, tnx=4.50, tnx_5d_bps=18.0
+        )
+        self.assertEqual(cautious["label"], "Cautious / choppy")
+
+        neutral = wmr.classify_market_mood(
+            vix=17.5, vix_5d=0.1, spy_5d_pct=0.2, spy_20d_pct=1.0, tnx=4.20, tnx_5d_bps=2.0
+        )
+        self.assertEqual(neutral["label"], "Neutral / mixed")
+
+    def test_mood_block_renders_in_recap(self):
+        mood = wmr.classify_market_mood(
+            vix=24.6, vix_5d=1.35, spy_5d_pct=-3.3, spy_20d_pct=-2.1, tnx=4.86, tnx_5d_bps=-14.0
+        )
+        text = wmr.format_recap(date(2026, 12, 21), date(2026, 12, 25), [], mood=mood)
+        self.assertIn("Market Mood Entering Week: Risk-off / stressed", text)
+        self.assertIn("VIX 24.6", text)
+        self.assertIn("SPY -3.3% 5d", text)
+        self.assertIn("10Y 4.86%", text)
+
+
 if __name__ == "__main__":
     unittest.main()
