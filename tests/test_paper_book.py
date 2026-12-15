@@ -321,11 +321,14 @@ class MomentumBooks(unittest.TestCase):
         self.assertEqual(len(state["books"]["rsi50"]["open"]), 2)
 
     def test_missing_momentum_skips_and_says_so(self):
-        cal, names, bars = self._setup(2)
+        cal, names, _ = self._setup(2)
+        day = max(pb.FORWARD_SINCE.values())
+        self.assertIn(day, cal)
+        bars = {nm: {day: 10.0} for nm in names}
         state = pb.new_state()
         notes = pb.advance(
-            state, session=FWD, ranked=self._ranked(names), allow_entries=True,
-            calendar=cal, bars=bars, rsi_by_ticker={}, momentum=None,
+            state, session=day, ranked=self._ranked(names), allow_entries=True,
+            calendar=cal, bars=bars, rsi_by_ticker={}, momentum=None, resid_momentum=None,
         )
         for name in pb.MOMENTUM_BOOKS:
             self.assertEqual(state["books"][name]["open"], [], name)
@@ -500,6 +503,152 @@ class MomentumLoader(unittest.TestCase):
                 pb.fetch_yahoo_frames = original
         self.assertEqual(ranks, {"AAA": 0.8})
         self.assertIsNone(note)
+
+
+class ResidualMomentum(unittest.TestCase):
+    @staticmethod
+    def _synth_bars(cal):
+        """Build SPY + 9 stocks across the 12-7m window with known alpha/beta profiles."""
+        import math
+
+        n = len(cal)
+        # Alternating positive-drift SPY returns so variance is non-zero and SPY rallies overall.
+        spy_rets = [0.001 + 0.008 * math.sin(i * 0.7) for i in range(n - 1)]
+        spy_px = [100.0]
+        for r in spy_rets:
+            spy_px.append(spy_px[-1] * (1.0 + r))
+        bars = {"SPY": dict(zip(cal, spy_px))}
+        # R0..R8: Rk has daily alpha = (k - 4) * 0.0008 and alternating idiosyncratic noise.
+        # Give R0 high beta (2.5) so its raw return beats low-beta names when SPY rallies,
+        # while its residual alpha is strictly negative.
+        for k in range(9):
+            beta = 2.5 if k == 0 else 0.8
+            alpha = (k - 4) * 0.0008
+            px = [100.0]
+            for i, r in enumerate(spy_rets):
+                eps = 0.003 * math.cos(i * 1.3 + k)
+                px.append(px[-1] * (1.0 + alpha + beta * r + eps))
+            bars[f"R{k}"] = dict(zip(cal, px))
+        return bars
+
+    def test_high_beta_zero_alpha_loses_to_positive_alpha(self):
+        cal = _cal(pb.MOM_LONG_SESSIONS + 10)
+        bars = self._synth_bars(cal)
+        session = cal[-1]
+        s0 = pb.residual_momentum_score("R0", session, cal, bars)
+        s8 = pb.residual_momentum_score("R8", session, cal, bars)
+        self.assertIsNotNone(s0)
+        self.assertIsNotNone(s8)
+        self.assertLess(s0, 0.0)
+        self.assertGreater(s8, 0.0)
+        ranks = pb.residual_momentum_percentiles(session, cal, bars, ["R0", "R4", "R8"])
+        self.assertAlmostEqual(ranks["R0"], 1 / 9)
+        self.assertAlmostEqual(ranks["R8"], 1.0)
+
+    def test_outside_ticker_regresses_against_universe_spy(self):
+        cal = _cal(pb.MOM_LONG_SESSIONS + 10)
+        bars = self._synth_bars(cal)
+        extra = {"OUT": dict(bars["R8"])}
+        ranks = pb.residual_momentum_percentiles(cal[-1], cal, bars, ["OUT"], other_bars=extra)
+        self.assertAlmostEqual(ranks["OUT"], 1.0)
+
+    def test_short_history_is_omitted(self):
+        cal = _cal(pb.MOM_LONG_SESSIONS + 10)
+        bars = self._synth_bars(cal)
+        bars["IPO"] = {d: 50.0 for d in cal[-30:]}
+        ranks = pb.residual_momentum_percentiles(cal[-1], cal, bars, ["IPO", "R8"])
+        self.assertNotIn("IPO", ranks)
+        self.assertIn("R8", ranks)
+
+    def test_forward_since_and_independent_gate(self):
+        cal = _cal(30, "2026-12-01")
+        dec7 = "2026-12-07"
+        dec15 = "2026-12-15"
+        self.assertIn(dec7, cal)
+        self.assertIn(dec15, cal)
+        bars = {t: {d: 20.0 for d in cal} for t in ("A", "B", "C")}
+        ranked = [
+            {"ticker": "A", "score": 90, "pct_from_ath": -10.0},
+            {"ticker": "B", "score": 80, "pct_from_ath": -15.0},
+            {"ticker": "C", "score": 70, "pct_from_ath": -12.0},
+        ]
+        # Before 2026-12-15: mom_rsi42 enters, resid_mom_rsi42 stays empty.
+        state = pb.new_state()
+        pb.advance(
+            state, session=dec7, ranked=ranked, allow_entries=True, calendar=cal, bars=bars,
+            rsi_by_ticker={}, momentum={"A": 0.9, "B": 0.2, "C": 0.5},
+            resid_momentum={"A": 0.9, "B": 0.9, "C": 0.9},
+        )
+        self.assertEqual([p["ticker"] for p in state["books"]["mom_rsi42"]["open"]], ["A"])
+        self.assertEqual(state["books"]["resid_mom_rsi42"]["open"], [])
+
+        # On 2026-12-15: resid_mom_rsi42 gates strictly by resid_momentum and sorts by score.
+        state2 = pb.new_state()
+        pb.advance(
+            state2, session=dec15, ranked=ranked, allow_entries=True, calendar=cal, bars=bars,
+            rsi_by_ticker={}, momentum={"A": 0.95, "B": 0.1, "C": 0.2},
+            resid_momentum={"A": 0.4, "B": 0.85, "C": 0.90},
+        )
+        self.assertEqual([p["ticker"] for p in state2["books"]["mom_rsi42"]["open"]], ["A"])
+        self.assertEqual([p["ticker"] for p in state2["books"]["resid_mom_rsi42"]["open"]], ["B", "C"])
+        self.assertAlmostEqual(state2["books"]["resid_mom_rsi42"]["open"][0]["resid_mom_rank"], 0.85)
+
+    def test_missing_resid_momentum_skips_only_resid_book(self):
+        cal = _cal(30, "2026-12-01")
+        bars = {"A": {"2026-12-15": 20.0}}
+        state = pb.new_state()
+        notes = pb.advance(
+            state, session="2026-12-15", ranked=[{"ticker": "A", "score": 90, "pct_from_ath": -10.0}],
+            allow_entries=True, calendar=cal, bars=bars, rsi_by_ticker={},
+            momentum={"A": 0.9}, resid_momentum=None,
+        )
+        self.assertEqual([p["ticker"] for p in state["books"]["mom_rsi42"]["open"]], ["A"])
+        self.assertEqual(state["books"]["resid_mom_rsi42"]["open"], [])
+        self.assertTrue(any("resid_mom_rsi42" in n and "unavailable" in n for n in notes))
+
+    def test_bundle_cache_refreshes_when_legacy_cache_lacks_resid_ranks(self):
+        import json
+        import tempfile
+        from unittest import mock
+
+        import pandas as pd
+
+        cal = _cal(pb.MOM_LONG_SESSIONS + 10)
+        bars = self._synth_bars(cal)
+        frames = {
+            t: pd.DataFrame({"Close": [bars[t][d] for d in cal]}, index=pd.to_datetime(cal))
+            for t in bars
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mom.json"
+            # Legacy cache without resid_ranks
+            path.write_text(
+                json.dumps({"session": cal[-1], "covered": ["R8"], "ranks": {"R8": 0.8}}),
+                encoding="utf-8",
+            )
+            calls = []
+
+            def fake_schwab(names, *args, **kwargs):
+                calls.append(len(names))
+                return {n: frames[n] for n in names if n in frames}, None
+
+            with mock.patch(
+                "stock_screener.data.universe.resolve_universe",
+                return_value=[f"R{k}" for k in range(9)],
+            ), mock.patch.object(pb, "fetch_schwab_history", fake_schwab):
+                raw, resid, note = pb.load_momentum_bundle(
+                    cal[-1], ["R8"], {}, cache_path=path
+                )
+                # Second call must reuse cache without refetching.
+                raw2, resid2, note2 = pb.load_momentum_bundle(
+                    cal[-1], ["R8"], {}, cache_path=path
+                )
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(note)
+        self.assertIsNone(note2)
+        self.assertAlmostEqual(resid["R8"], 1.0)
+        self.assertEqual(raw, raw2)
+        self.assertEqual(resid, resid2)
 
 
 class PriceSource(unittest.TestCase):

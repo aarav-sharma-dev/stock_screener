@@ -14,17 +14,19 @@ the trigger-day close must be the lowest close of the last 20 sessions. That
 gate came from ``experiment_athdip_entry_timing.py`` (in-sample, 8 entries x 2
 exits). Treat it as a forward test, not a proven rule.
 
-Two momentum books (``mom_rsi42``, ``mom_depth_rsi42``) test the result of
-``experiment_athdip_literature.py`` and ``experiment_athdip_book_variants.py``
-(in-sample, 2024-12 to 2026-12, so exploratory): enter only names whose 12-7
-month return is in the top third of the S&P 500 on the trigger session, and
-sell on the first daily RSI(14) > 50 with a 42-session stop. ``mom_rsi42`` fills
-free slots by score, like the other books. ``mom_depth_rsi42`` fills them deepest
-below the all-time high first (the least tested idea). Both start on
-``FORWARD_SINCE`` and never replay earlier sessions, so their record is out of
-sample. The S&P 500 closes come from Schwab first, with Yahoo filling names Schwab
-misses (the note says so). If neither works on a day, they skip that day's
-entries and the note says so.
+Three momentum books (``mom_rsi42``, ``mom_depth_rsi42``, ``resid_mom_rsi42``)
+test momentum gates on top of the athdip triggers with the RSI(14) > 50 exit and
+a 42-session stop. ``mom_rsi42`` and ``mom_depth_rsi42`` use the raw 12-7 month
+return top third (from ``experiment_athdip_literature.py`` and
+``experiment_athdip_book_variants.py``; ``mom_depth_rsi42`` fills free slots
+deepest below the all-time high first). ``resid_mom_rsi42`` uses the top third
+of SPY-residualized 12-7 month momentum (Blitz, Huij & Martens 2011: OLS
+``alpha / std(eps)`` against SPY daily returns over the same 12-7 month window),
+filling free slots by score. All three start on ``FORWARD_SINCE`` and never
+replay earlier sessions, so their record is out of sample. The S&P 500 closes
+come from Schwab first, with Yahoo filling names Schwab misses (the note says
+so). If neither works on a day, they skip that day's entries and the note says
+so.
 
 The screen lists a name for 5 days after its trigger. Only the trigger day
 enters, like the 2026 test; later days on the list do not. A name that prints
@@ -44,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -68,6 +71,7 @@ BOOKS = (
     "rsi50_low20",
     "mom_rsi42",
     "mom_depth_rsi42",
+    "resid_mom_rsi42",
 )
 EXIT_RULE = {
     "hold10": "hold10",
@@ -76,20 +80,27 @@ EXIT_RULE = {
     "rsi50_low20": "rsi50",
     "mom_rsi42": "rsi50_t42",
     "mom_depth_rsi42": "rsi50_t42",
+    "resid_mom_rsi42": "rsi50_t42",
 }
 LOW20_BOOKS = frozenset({"hold10_low20", "rsi50_low20"})
 LOW_WINDOW = 20
-# Momentum books (forward test of experiment_athdip_literature.py): only names whose
-# 12-7 month return is in the top third of the S&P 500 on the trigger session.
-MOMENTUM_BOOKS = frozenset({"mom_rsi42", "mom_depth_rsi42"})
+# Momentum books (forward tests): only names in the top third of the S&P 500 on the
+# trigger session by 12-7 month return (mom_*) or SPY-residualized 12-7 momentum (resid_mom_*).
+MOMENTUM_BOOKS = frozenset({"mom_rsi42", "mom_depth_rsi42", "resid_mom_rsi42"})
+RESID_MOMENTUM_BOOKS = frozenset({"resid_mom_rsi42"})
 DEPTH_RANKED = frozenset({"mom_depth_rsi42"})  # fill slots deepest below ATH first
 MOM_TOP = 2.0 / 3.0
 MOM_RECENT_SESSIONS = 126
 MOM_LONG_SESSIONS = 252
+MOM_MIN_RESID_PAIRS = 100
 MOM_HISTORY_DAYS = 420  # calendar days of Schwab history; ~290 sessions covers the lookback
-# These books never replay the past: the rule was found on 2024-12 to 2026-12 data, so only
-# sessions from this date on count as out of sample.
-FORWARD_SINCE = {"mom_rsi42": "2026-12-07", "mom_depth_rsi42": "2026-12-07"}
+# These books never replay the past: the rules came from 2024-12 to 2026-12 tests, so only
+# sessions from each book's start date on count as out of sample.
+FORWARD_SINCE = {
+    "mom_rsi42": "2026-12-07",
+    "mom_depth_rsi42": "2026-12-07",
+    "resid_mom_rsi42": "2026-12-15",
+}
 MAX_POSITIONS = 10
 TIME_STOP = 20
 TIME_STOP_LONG = 42
@@ -321,6 +332,83 @@ def momentum_percentiles(
     return out
 
 
+def residual_momentum_score(
+    ticker: str,
+    session: str,
+    calendar: list[str],
+    bars: dict[str, dict[str, float]],
+    spy_bars: dict[str, float] | None = None,
+) -> float | None:
+    """Market-residualized 12-7 month momentum (Blitz, Huij & Martens 2011).
+
+    Regresses daily simple returns of ``ticker`` on SPY daily simple returns across
+    the 12-7 month window (sessions ``i-252 .. i-126``) with an intercept, and
+    returns ``alpha / std(eps)`` (equivalently ``mean(y - beta*x) / std(y - beta*x)``).
+    None when history is too short or variance is degenerate.
+    """
+    if session not in calendar:
+        return None
+    i = calendar.index(session)
+    if i < MOM_LONG_SESSIONS:
+        return None
+    stock_days = bars.get(ticker, {})
+    market_days = spy_bars if spy_bars is not None else bars.get("SPY", {})
+    xs: list[float] = []
+    ys: list[float] = []
+    for k in range(i - MOM_LONG_SESSIONS + 1, i - MOM_RECENT_SESSIONS + 1):
+        d0, d1 = calendar[k - 1], calendar[k]
+        s0, s1 = stock_days.get(d0), stock_days.get(d1)
+        m0, m1 = market_days.get(d0), market_days.get(d1)
+        if not s0 or not s1 or not m0 or not m1 or s0 <= 0 or s1 <= 0 or m0 <= 0 or m1 <= 0:
+            continue
+        xs.append(m1 / m0 - 1.0)
+        ys.append(s1 / s0 - 1.0)
+    n = len(xs)
+    if n < MOM_MIN_RESID_PAIRS:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    xvar = sum((x - mx) ** 2 for x in xs)
+    if xvar <= 1e-12:
+        return None
+    beta = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / xvar
+    alpha = my - beta * mx
+    sse = sum((y - (alpha + beta * x)) ** 2 for x, y in zip(xs, ys))
+    sd = math.sqrt(sse / (n - 1))
+    if sd <= 1e-8:
+        return None
+    return alpha / sd
+
+
+def residual_momentum_percentiles(
+    session: str,
+    calendar: list[str],
+    universe_bars: dict[str, dict[str, float]],
+    tickers: list[str],
+    other_bars: dict[str, dict[str, float]] | None = None,
+) -> dict[str, float]:
+    """Percentile of each ticker's residual 12-7 month momentum within the universe."""
+    spy_days = universe_bars.get("SPY", {})
+    dist = [
+        v
+        for t in universe_bars
+        if t != "SPY"
+        for v in [residual_momentum_score(t, session, calendar, universe_bars, spy_bars=spy_days)]
+        if v is not None
+    ]
+    if not dist:
+        return {}
+    out: dict[str, float] = {}
+    for ticker in tickers:
+        value = residual_momentum_score(ticker, session, calendar, universe_bars, spy_bars=spy_days)
+        if value is None and other_bars is not None:
+            value = residual_momentum_score(ticker, session, calendar, other_bars, spy_bars=spy_days)
+        if value is None:
+            continue
+        out[ticker] = sum(1 for v in dist if v <= value) / len(dist)
+    return out
+
+
 def _close_trade(pos: dict, exit_info: dict, cost: float) -> dict:
     closed = dict(pos)
     closed.update(exit_info)
@@ -380,7 +468,7 @@ def select_entries(
             "entry_px": px,
             "score": row["score"],
         }
-        for key in ("mom_rank", "pct_from_ath"):
+        for key in ("mom_rank", "resid_mom_rank", "pct_from_ath"):
             if row.get(key) is not None:
                 lot[key] = row[key]
         picked.append(lot)
@@ -397,14 +485,15 @@ def advance(
     bars: dict[str, dict[str, float]],
     rsi_by_ticker: dict[str, dict[str, float]],
     momentum: dict[str, float] | None = None,
+    resid_momentum: dict[str, float] | None = None,
 ) -> list[str]:
     """Update every book through ``session``. Returns human-readable notes.
 
     Exits always run. Entries run only when ``allow_entries`` is true and this
     session has not already opened trades. ``ranked`` must already be limited
-    to names that triggered on ``session``. ``momentum`` maps ticker to its 12-7
-    month percentile in the S&P 500 on ``session``; the momentum books need it and
-    skip entries when it is None.
+    to names that triggered on ``session``. ``momentum`` and ``resid_momentum``
+    map ticker to its 12-7 month raw and SPY-residualized percentiles in the
+    S&P 500 on ``session``; each momentum book skips entries when its map is None.
     """
     notes: list[str] = []
     cost = float(state.get("cost_per_side", COST_PER_SIDE))
@@ -443,14 +532,17 @@ def advance(
         if name in MOMENTUM_BOOKS:
             if session < FORWARD_SINCE.get(name, ""):
                 continue  # forward test only; never replay earlier sessions
-            if momentum is None:
+            use_resid = name in RESID_MOMENTUM_BOOKS
+            rank_map = resid_momentum if use_resid else momentum
+            lot_key = "resid_mom_rank" if use_resid else "mom_rank"
+            if rank_map is None:
                 if ranked:
                     notes.append(f"{name}: momentum ranks unavailable; entries skipped")
                 continue
             candidates = [
-                dict(r, mom_rank=momentum[r["ticker"]])
+                dict(r, **{lot_key: rank_map[r["ticker"]]})
                 for r in ranked
-                if momentum.get(r["ticker"], -1.0) >= MOM_TOP
+                if rank_map.get(r["ticker"], -1.0) >= MOM_TOP
             ]
             if name in DEPTH_RANKED:
                 # Deepest below ATH first; a missing depth sorts as 0.0, like the backtest.
@@ -698,21 +790,22 @@ def load_prices(tickers: list[str]) -> tuple[dict, str | None]:
     return frames, f"Schwab daily history failed ({schwab_error}); used Yahoo daily closes."
 
 
-def load_momentum(
+def load_momentum_bundle(
     session: str,
     tickers: list[str],
     bars: dict[str, dict[str, float]],
     *,
     cache_path: Path = MOMENTUM_CACHE_PATH,
-) -> tuple[dict[str, float] | None, str | None]:
-    """12-7 month percentiles for ``tickers`` on ``session``, with a note.
+    require_resid: bool = True,
+) -> tuple[dict[str, float] | None, dict[str, float] | None, str | None]:
+    """Raw and SPY-residualized 12-7 month percentiles from one S&P 500 close fetch.
 
     Ranks against today's S&P 500 plus the triggered names. Daily closes come from
     Schwab first (``MOM_HISTORY_DAYS`` of history). Any name Schwab fails on, or
     returns with fewer than ``MOM_LONG_SESSIONS`` + 1 bars, is filled from Yahoo, and
     the note says so. If nothing usable comes back from either source the result is
-    ``(None, note)`` and the momentum books skip the day. Cached per session so a
-    rerun does not refetch.
+    ``(None, None, note)`` and the momentum books skip the day. Cached per session so
+    a rerun does not refetch.
     """
     cached: dict = {}
     if cache_path.is_file():
@@ -720,14 +813,20 @@ def load_momentum(
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             cached = {}
-    if cached.get("session") == session and set(tickers) <= set(cached.get("covered", [])):
-        return dict(cached.get("ranks", {})), None
+    cache_has_resid = isinstance(cached.get("resid_ranks"), dict)
+    if (
+        cached.get("session") == session
+        and set(tickers) <= set(cached.get("covered", []))
+        and (not require_resid or cache_has_resid)
+    ):
+        resid_cached = dict(cached["resid_ranks"]) if cache_has_resid else None
+        return dict(cached.get("ranks", {})), resid_cached, None
     try:
         from stock_screener.data.universe import resolve_universe
 
         names = sorted(set(resolve_universe(limit=None, universe="sp500")) | {"SPY"} | set(tickers))
     except Exception as exc:  # noqa: BLE001 — report and skip the momentum books
-        return None, f"momentum ranks unavailable ({exc.__class__.__name__}); momentum books skipped"
+        return None, None, f"momentum ranks unavailable ({exc.__class__.__name__}); momentum books skipped"
 
     schwab_error: str | None = None
     try:
@@ -746,12 +845,12 @@ def load_momentum(
                     usable[t] = f
         except Exception as exc:  # noqa: BLE001
             if "SPY" not in usable:
-                return None, (
+                return None, None, (
                     f"momentum ranks unavailable (Schwab {schwab_error or 'short history'}, "
                     f"Yahoo {exc.__class__.__name__}); momentum books skipped"
                 )
         if not any(t in usable for t in names if t != "SPY") or "SPY" not in usable:
-            return None, "momentum ranks unavailable (no usable closes); momentum books skipped"
+            return None, None, "momentum ranks unavailable (no usable closes); momentum books skipped"
         if len(missing) == len(names):
             reason = f"Schwab failed ({schwab_error})" if schwab_error else "Schwab history too short"
             note = f"{reason}; momentum ranks used Yahoo daily closes."
@@ -763,13 +862,38 @@ def load_momentum(
             )
     calendar, universe_bars = bars_from_frames(usable)
     if session not in calendar:
-        return None, f"momentum ranks unavailable (no bar for {session}); momentum books skipped"
+        return None, None, f"momentum ranks unavailable (no bar for {session}); momentum books skipped"
     ranks = momentum_percentiles(session, calendar, universe_bars, tickers, other_bars=bars)
+    resid_ranks = residual_momentum_percentiles(
+        session, calendar, universe_bars, tickers, other_bars=bars
+    )
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(
-        json.dumps({"session": session, "covered": sorted(tickers), "ranks": ranks}, indent=2)
+        json.dumps(
+            {
+                "session": session,
+                "covered": sorted(tickers),
+                "ranks": ranks,
+                "resid_ranks": resid_ranks,
+            },
+            indent=2,
+        )
         + "\n",
         encoding="utf-8",
+    )
+    return ranks, resid_ranks, note
+
+
+def load_momentum(
+    session: str,
+    tickers: list[str],
+    bars: dict[str, dict[str, float]],
+    *,
+    cache_path: Path = MOMENTUM_CACHE_PATH,
+) -> tuple[dict[str, float] | None, str | None]:
+    """Raw 12-7 month percentiles for ``tickers`` on ``session`` (backwards-compatible wrapper)."""
+    ranks, _resid, note = load_momentum_bundle(
+        session, tickers, bars, cache_path=cache_path, require_resid=False
     )
     return ranks, note
 
@@ -796,9 +920,9 @@ def run(now_ct: datetime | None = None, *, screen_path: Path = SCREEN_PATH) -> i
     allow_entries = bool(screen) and screen_day == session
     rsi_by_ticker = {t: rsi_table(days) for t, days in bars.items() if t != "SPY"}
     triggered = [r for r in screen if r.get("trigger_date") == session]
-    momentum, momentum_note = None, None
+    momentum, resid_momentum, momentum_note = None, None, None
     if allow_entries and triggered and session >= min(FORWARD_SINCE.values()):
-        momentum, momentum_note = load_momentum(
+        momentum, resid_momentum, momentum_note = load_momentum_bundle(
             session, [r["ticker"] for r in triggered], bars
         )
     notes = advance(
@@ -810,6 +934,7 @@ def run(now_ct: datetime | None = None, *, screen_path: Path = SCREEN_PATH) -> i
         bars=bars,
         rsi_by_ticker=rsi_by_ticker,
         momentum=momentum,
+        resid_momentum=resid_momentum,
     )
     if momentum_note:
         notes.insert(0, momentum_note)
