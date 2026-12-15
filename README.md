@@ -168,6 +168,7 @@ CRON_TZ=America/Chicago
 0 19 * * 1-5 /home/asharma/bin/stock-screener-alert.sh
 15 8 * * 0 /home/asharma/bin/schwab-refresh.sh
 15 7 * * 1-5 /home/asharma/bin/institutions-13f-refresh.sh
+0 19 * * 5 /home/asharma/bin/weekly-macro-recap.sh
 ```
 
 | When (CT) | Mode |
@@ -177,6 +178,7 @@ CRON_TZ=America/Chicago
 | **19:00** | Same full screen again (EOD new-symbol Slack), then the paper book, which can open new athdip entries |
 | **Sunday 08:15** | Rotate the Schwab refresh token (`scripts/schwab-refresh.sh`). Weekday scans already rotate it; this covers a quiet week. A dead login still needs `scripts/schwab_auth.py` on the VM. |
 | **Weekdays 07:15** | Refresh the curated 13F cache on the first weekday after each filing deadline (Feb 14, May 15, Aug 14, Nov 14). Other mornings the script exits without downloading. New-signal alerts then append a `13F:` note for names those managers hold. |
+| **Friday 19:00** | Next-week US macro & market calendar recap (`scripts/weekly_macro_recap.py` via `scripts/weekly-macro-recap.sh`). Pulls scheduled BLS/BEA/Census/Fed/DOL releases (FOMC, CPI, PPI, NFP, PCE, GDP, Retail Sales, Claims), adds NYSE holidays/early closes and monthly/quarterly OPEX, flags open paper-book tickers with earnings next week, and posts to Slack via `SCREENER_SLACK_WEBHOOK`. |
 
 Deploy after `git pull` on the VM:
 
