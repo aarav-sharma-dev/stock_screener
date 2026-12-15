@@ -121,7 +121,7 @@ That also diffs vs `output/signal_snapshot.json` and alerts when a symbol enters
 
 ### Paper book (athdip forward test)
 
-After each full screen, `scripts/paper_book.py` updates a forward paper book. It places no orders. Four books share the same athdip triggers, and two momentum books add a gate on top (below):
+After each full screen, `scripts/paper_book.py` updates a forward paper book. It places no orders. Four books share the same athdip triggers, and three momentum books add a gate on top (below):
 
 | Book | Exit | Entry |
 |------|------|-------|
@@ -130,16 +130,17 @@ After each full screen, `scripts/paper_book.py` updates a forward paper book. It
 | `hold10_low20` | Same as `hold10` | Only when the trigger-day close is the lowest close of the last 20 sessions |
 | `rsi50_low20` | Same as `rsi50` | Only when the trigger-day close is the lowest close of the last 20 sessions |
 
-Two more books are forward tests of an in-sample result (`scripts/experiment_athdip_literature.py`; 24 months, one bull market, today's S&P 500 members, so exploratory). They start on 2026-12-07 and are never replayed:
+Three more books are forward tests of literature-motivated gates (24-month in-sample tests, today's S&P 500 members, so exploratory). They never replay earlier dates:
 
 | Book | Exit | Entry |
 |------|------|-------|
-| `mom_rsi42` | First later close with daily RSI(14) > 50, or a 42-session stop | Only names whose 12-7 month return is in the top third of the S&P 500 on the trigger session. Free slots fill by score |
-| `mom_depth_rsi42` | Same as `mom_rsi42` | Same gate. Free slots fill deepest below the all-time high first (the least tested idea) |
+| `mom_rsi42` | First later close with daily RSI(14) > 50, or a 42-session stop | Start 2026-12-07. Only names whose 12-7 month return is in the top third of the S&P 500 on the trigger session. Free slots fill by score |
+| `mom_depth_rsi42` | Same as `mom_rsi42` | Start 2026-12-07. Same gate. Free slots fill deepest below the all-time high first (the least tested idea) |
+| `resid_mom_rsi42` | Same as `mom_rsi42` | Start 2026-12-15. Top third of SPY-residualized 12-7 month momentum (Blitz, Huij & Martens 2011: OLS `alpha / std(eps)` vs SPY daily returns). Free slots fill by score |
 
-The momentum books fetch S&P 500 daily closes from Yahoo on a day that has triggers, and cache the ranks in `output/paper_book_momentum.json`. If the fetch fails, they skip that day's entries and the run output says so.
+The momentum books fetch S&P 500 daily closes once on a day that has triggers (420 days of history) and cache both raw and residual ranks in `output/paper_book_momentum.json`. Schwab comes first. A name Schwab fails on, or returns with under 253 bars, is filled from Yahoo, and the run output says Schwab failed. If Schwab errors three times in a row (a dead login), the rest of the fetch goes to Yahoo. If neither source works, they skip that day's entries and the run output says so.
 
-Rules shared by all six books, except where the momentum books differ above:
+Rules shared by all seven books, except where the momentum books differ above:
 
 - A name enters only on the session its 4h RSI low printed (`trigger_date`), at that day's daily close. Later days on the screen do not enter.
 - 10 slots per book, 10 bps per side, and a 20-session time stop (42 for the momentum books).

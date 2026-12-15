@@ -41,6 +41,7 @@ BOOK_LABELS = {
     "rsi50_low20": "RSI 50 + 20-day low",
     "mom_rsi42": "Momentum + RSI 50 (42-day stop)",
     "mom_depth_rsi42": "Momentum, deepest first + RSI 50 (42-day stop)",
+    "resid_mom_rsi42": "Residual momentum + RSI 50 (42-day stop)",
 }
 BOOK_SUMMARY_LABELS = {
     "hold10": "Hold 10 sessions",
@@ -49,6 +50,7 @@ BOOK_SUMMARY_LABELS = {
     "rsi50_low20": "RSI(14) above 50, 20-day low only",
     "mom_rsi42": "Momentum top third, RSI(14) above 50, 42-session stop (forward test from 2026-12-07)",
     "mom_depth_rsi42": "Momentum top third, deepest below ATH first, RSI(14) above 50, 42-session stop (forward test from 2026-12-07)",
+    "resid_mom_rsi42": "Residual momentum top third (Blitz 2011), RSI(14) above 50, 42-session stop (forward test from 2026-12-15)",
 }
 
 
@@ -170,6 +172,10 @@ def build_markdown(state: dict, marks: dict[tuple[str, str], float], session: st
         "first later close with daily RSI(14) > 50, with a 42-session stop. Momentum fills free "
         "slots by score; Momentum, deepest first fills them deepest below the all-time high first "
         "(least tested). Both come from an in-sample backtest, so they are exploratory.",
+        "- **Residual momentum book (forward test from 2026-12-15, never replayed):** Blitz, Huij "
+        "& Martens (2011) market-residualized 12-7 month momentum (OLS alpha / std(eps) against SPY "
+        "daily returns), top third of the S&P 500, free slots filled by score, RSI(14) > 50 or "
+        "42-session stop. Tested as a lower-drawdown alternative to raw momentum.",
         "",
     ]
 
