@@ -22,7 +22,8 @@ sell on the first daily RSI(14) > 50 with a 42-session stop. ``mom_rsi42`` fills
 free slots by score, like the other books. ``mom_depth_rsi42`` fills them deepest
 below the all-time high first (the least tested idea). Both start on
 ``FORWARD_SINCE`` and never replay earlier sessions, so their record is out of
-sample. If S&P 500 prices cannot be fetched on a day, they skip that day's
+sample. The S&P 500 closes come from Schwab first, with Yahoo filling names Schwab
+misses (the note says so). If neither works on a day, they skip that day's
 entries and the note says so.
 
 The screen lists a name for 5 days after its trigger. Only the trigger day
@@ -85,6 +86,7 @@ DEPTH_RANKED = frozenset({"mom_depth_rsi42"})  # fill slots deepest below ATH fi
 MOM_TOP = 2.0 / 3.0
 MOM_RECENT_SESSIONS = 126
 MOM_LONG_SESSIONS = 252
+MOM_HISTORY_DAYS = 420  # calendar days of Schwab history; ~290 sessions covers the lookback
 # These books never replay the past: the rule was found on 2024-12 to 2026-12 data, so only
 # sessions from this date on count as out of sample.
 FORWARD_SINCE = {"mom_rsi42": "2026-12-07", "mom_depth_rsi42": "2026-12-07"}
@@ -612,6 +614,42 @@ def fetch_frames(tickers: list[str]):
     return frames
 
 
+def fetch_schwab_history(
+    tickers: list[str],
+    days: int = MOM_HISTORY_DAYS,
+    *,
+    max_consecutive_errors: int = 3,
+):
+    """Schwab daily frames over ``days`` calendar days: ``(frames, last_error_name)``.
+
+    A name that errors maps to None. After ``max_consecutive_errors`` errors in a row
+    the loop stops (a dead login fails every call), and the names not reached are
+    absent from the result, so the caller fills them from Yahoo. Login problems
+    raised while building the client propagate.
+    """
+    import pandas as pd
+
+    from stock_screener.data.schwab import get_client, price_history_daily
+
+    client = get_client(interactive=False)
+    end = pd.Timestamp.now(tz="UTC")
+    start = end - pd.Timedelta(days=days)
+    frames: dict = {}
+    streak = 0
+    last_error: str | None = None
+    for ticker in tickers:
+        try:
+            frames[ticker] = price_history_daily(ticker, start=start, end=end, client=client)
+            streak = 0
+        except Exception as exc:  # noqa: BLE001 — per-name failure, counted
+            frames[ticker] = None
+            last_error = exc.__class__.__name__
+            streak += 1
+            if streak >= max_consecutive_errors:
+                break
+    return frames, last_error
+
+
 def fetch_yahoo_frames(tickers: list[str], years: int = 2):
     """Yahoo daily closes, dividend-adjusted, shaped like the Schwab frames."""
     import pandas as pd
@@ -667,11 +705,14 @@ def load_momentum(
     *,
     cache_path: Path = MOMENTUM_CACHE_PATH,
 ) -> tuple[dict[str, float] | None, str | None]:
-    """12-7 month percentiles for ``tickers`` on ``session``, with a note on failure.
+    """12-7 month percentiles for ``tickers`` on ``session``, with a note.
 
-    Ranks against today's S&P 500 using Yahoo adjusted daily closes (the data the
-    backtest used) and the Yahoo SPY calendar, which has the 252+ sessions of history
-    that the Schwab frames may not. Cached per session so a rerun does not refetch.
+    Ranks against today's S&P 500 plus the triggered names. Daily closes come from
+    Schwab first (``MOM_HISTORY_DAYS`` of history). Any name Schwab fails on, or
+    returns with fewer than ``MOM_LONG_SESSIONS`` + 1 bars, is filled from Yahoo, and
+    the note says so. If nothing usable comes back from either source the result is
+    ``(None, note)`` and the momentum books skip the day. Cached per session so a
+    rerun does not refetch.
     """
     cached: dict = {}
     if cache_path.is_file():
@@ -684,13 +725,45 @@ def load_momentum(
     try:
         from stock_screener.data.universe import resolve_universe
 
-        names = resolve_universe(limit=None, universe="sp500")
-        frames = fetch_yahoo_frames(sorted(set(names) | {"SPY"}), years=2)
-        calendar, universe_bars = bars_from_frames(frames)
+        names = sorted(set(resolve_universe(limit=None, universe="sp500")) | {"SPY"} | set(tickers))
     except Exception as exc:  # noqa: BLE001 — report and skip the momentum books
         return None, f"momentum ranks unavailable ({exc.__class__.__name__}); momentum books skipped"
+
+    schwab_error: str | None = None
+    try:
+        frames, schwab_error = fetch_schwab_history(names)
+    except Exception as exc:  # noqa: BLE001 — e.g. a dead login; fill from Yahoo
+        frames, schwab_error = {}, exc.__class__.__name__
+    usable = {
+        t: f for t, f in frames.items() if f is not None and len(f) > MOM_LONG_SESSIONS
+    }
+    missing = [t for t in names if t not in usable]
+    note = None
+    if missing:
+        try:
+            for t, f in fetch_yahoo_frames(missing, years=2).items():
+                if f is not None:
+                    usable[t] = f
+        except Exception as exc:  # noqa: BLE001
+            if "SPY" not in usable:
+                return None, (
+                    f"momentum ranks unavailable (Schwab {schwab_error or 'short history'}, "
+                    f"Yahoo {exc.__class__.__name__}); momentum books skipped"
+                )
+        if not any(t in usable for t in names if t != "SPY") or "SPY" not in usable:
+            return None, "momentum ranks unavailable (no usable closes); momentum books skipped"
+        if len(missing) == len(names):
+            reason = f"Schwab failed ({schwab_error})" if schwab_error else "Schwab history too short"
+            note = f"{reason}; momentum ranks used Yahoo daily closes."
+        else:
+            note = (
+                f"Schwab history missing for {len(missing)} of {len(names)} names"
+                + (f" ({schwab_error})" if schwab_error else "")
+                + "; used Yahoo for them in the momentum ranks."
+            )
+    calendar, universe_bars = bars_from_frames(usable)
     if session not in calendar:
-        return None, f"momentum ranks unavailable (no Yahoo bar for {session}); momentum books skipped"
+        return None, f"momentum ranks unavailable (no bar for {session}); momentum books skipped"
     ranks = momentum_percentiles(session, calendar, universe_bars, tickers, other_bars=bars)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(
@@ -698,7 +771,7 @@ def load_momentum(
         + "\n",
         encoding="utf-8",
     )
-    return ranks, None
+    return ranks, note
 
 
 def run(now_ct: datetime | None = None, *, screen_path: Path = SCREEN_PATH) -> int:

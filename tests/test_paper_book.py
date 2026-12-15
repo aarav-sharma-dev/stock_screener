@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "src"))
 
 import paper_book as pb  # noqa: E402
 
@@ -358,24 +359,124 @@ class MomentumBooks(unittest.TestCase):
 
 
 class MomentumLoader(unittest.TestCase):
-    def test_loader_failure_is_reported_not_raised(self):
+    SESSION = "2026-12-04"
+    UNIVERSE = [f"M{k}" for k in range(9)]
+
+    @staticmethod
+    def _frames(names, n=pb.MOM_LONG_SESSIONS + 8, end="2026-12-04"):
+        """Flat closes, except the close 126 sessions back is 100 * (1 + 0.1 k) for M<k>."""
+        import pandas as pd
+
+        idx = pd.bdate_range(end=end, periods=n)
+        out = {}
+        for name in names:
+            close = [100.0] * n
+            if name.startswith("M"):
+                close[n - 1 - pb.MOM_RECENT_SESSIONS] = 100.0 * (1.0 + 0.1 * int(name[1:]))
+            out[name] = pd.DataFrame({"Close": close}, index=idx)
+        return out
+
+    def _load(self, *, schwab, yahoo, tickers=("M8",)):
+        """Run load_momentum with fake sources. ``schwab``/``yahoo`` are callables or frames."""
         import tempfile
+        from unittest import mock
 
-        with tempfile.TemporaryDirectory() as tmp:
-            original = pb.fetch_yahoo_frames
+        yahoo_calls: list[list[str]] = []
 
-            def boom(tickers, years=2):
-                raise OSError("no network")
+        def fake_schwab(names, *args, **kwargs):
+            if isinstance(schwab, Exception):
+                raise schwab
+            return schwab(names) if callable(schwab) else schwab
 
-            pb.fetch_yahoo_frames = boom
-            try:
-                ranks, note = pb.load_momentum(
-                    "2026-12-07", ["AAA"], {}, cache_path=Path(tmp) / "mom.json"
-                )
-            finally:
-                pb.fetch_yahoo_frames = original
+        def fake_yahoo(names, years=2):
+            yahoo_calls.append(list(names))
+            if isinstance(yahoo, Exception):
+                raise yahoo
+            return {n: f for n, f in self._frames(names).items()}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "stock_screener.data.universe.resolve_universe", return_value=self.UNIVERSE
+        ), mock.patch.object(pb, "fetch_schwab_history", fake_schwab), mock.patch.object(
+            pb, "fetch_yahoo_frames", fake_yahoo
+        ):
+            ranks, note = pb.load_momentum(
+                self.SESSION, list(tickers), {}, cache_path=Path(tmp) / "mom.json"
+            )
+        return ranks, note, yahoo_calls
+
+    def test_schwab_is_used_first_and_yahoo_is_not_called(self):
+        ranks, note, yahoo_calls = self._load(
+            schwab=lambda n: (self._frames(n), None), yahoo=AssertionError("no Yahoo")
+        )
+        self.assertIsNone(note)
+        self.assertEqual(yahoo_calls, [])
+        self.assertAlmostEqual(ranks["M8"], 1.0)
+
+    def test_dead_schwab_login_falls_back_to_yahoo_and_says_so(self):
+        ranks, note, yahoo_calls = self._load(schwab=RuntimeError("login"), yahoo=None)
+        self.assertEqual(len(yahoo_calls), 1)
+        self.assertIn("Schwab failed (RuntimeError)", note)
+        self.assertIn("Yahoo", note)
+        self.assertAlmostEqual(ranks["M8"], 1.0)
+
+    def test_only_names_schwab_missed_go_to_yahoo(self):
+        def partial(names):
+            frames = self._frames(names)
+            frames["M0"] = None  # an error for one name
+            frames["M1"] = frames["M1"].iloc[:50]  # too little history
+            return frames, "SchwabAPIError"
+
+        ranks, note, yahoo_calls = self._load(schwab=partial, yahoo=None)
+        self.assertEqual(yahoo_calls, [["M0", "M1"]])
+        self.assertIn("2 of 10 names", note)
+        self.assertAlmostEqual(ranks["M8"], 1.0)
+
+    def test_short_schwab_history_everywhere_uses_yahoo(self):
+        def short(names):
+            return {n: f.iloc[:50] for n, f in self._frames(names).items()}, None
+
+        ranks, note, yahoo_calls = self._load(schwab=short, yahoo=None)
+        self.assertEqual(len(yahoo_calls[0]), 10)
+        self.assertIn("history too short", note)
+        self.assertAlmostEqual(ranks["M8"], 1.0)
+
+    def test_both_sources_failing_is_reported_not_raised(self):
+        ranks, note, _ = self._load(schwab=RuntimeError("login"), yahoo=OSError("no network"))
         self.assertIsNone(ranks)
         self.assertIn("momentum books skipped", note)
+
+    def test_schwab_loop_stops_after_repeated_errors(self):
+        from unittest import mock
+
+        calls = []
+
+        def boom(symbol, **kwargs):
+            calls.append(symbol)
+            raise RuntimeError("401")
+
+        with mock.patch("stock_screener.data.schwab.get_client", return_value=object()), mock.patch(
+            "stock_screener.data.schwab.price_history_daily", boom
+        ):
+            frames, err = pb.fetch_schwab_history(["A", "B", "C", "D", "E"])
+        self.assertEqual(calls, ["A", "B", "C"])
+        self.assertEqual(err, "RuntimeError")
+        self.assertNotIn("D", frames)
+
+    def test_schwab_loop_resets_the_error_streak_on_success(self):
+        from unittest import mock
+
+        def flaky(symbol, **kwargs):
+            if symbol in ("B", "D"):
+                raise RuntimeError("one bad symbol")
+            return "ok"
+
+        with mock.patch("stock_screener.data.schwab.get_client", return_value=object()), mock.patch(
+            "stock_screener.data.schwab.price_history_daily", flaky
+        ):
+            frames, _ = pb.fetch_schwab_history(["A", "B", "C", "D", "E"])
+        self.assertEqual(set(frames), {"A", "B", "C", "D", "E"})
+        self.assertIsNone(frames["B"])
+        self.assertEqual(frames["E"], "ok")
 
     def test_cached_ranks_are_reused_for_the_same_session(self):
         import json
